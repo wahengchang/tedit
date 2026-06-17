@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一鍵示範(D23:一資料夾一專案一模板):同一個 card 專案,換兩份資料產出兩張圖。
+# 一次輸出兩張資料卡與六張 HTML 圖層範例。
 # 用法:從 repo 根目錄執行  bash examples/demo/render-all.sh
 set -euo pipefail
 
@@ -21,8 +21,11 @@ for data in a b; do
   echo "→ $png"
 done
 
-# html 圖層範例(無資料,純設計)
-node "$CLI" render "$DEMO/html-card" -o "$OUT/html-card.png"
-echo "→ $OUT/html-card.png"
+# HTML 範例沒有綁定變數，可省略資料檔。
+for tpl in html-card html-badge html-stats html-pricing html-quote html-photo; do
+  png="$OUT/$tpl.png"
+  node "$CLI" render "$DEMO/$tpl" -o "$png"
+  echo "→ $png"
+done
 
-echo "完成,見 $OUT/"
+echo "完成，見 $OUT/"

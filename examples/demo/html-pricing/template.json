@@ -1,0 +1,21 @@
+{
+  "teditVersion": "0.1",
+  "canvas": {
+    "width": 520,
+    "height": 640,
+    "background": "#eef2f7"
+  },
+  "elements": [
+    {
+      "id": "card",
+      "type": "html",
+      "x": 0,
+      "y": 0,
+      "width": 520,
+      "height": 640,
+      "rotation": 0,
+      "src": "html/pricing.html"
+    }
+  ],
+  "bindings": []
+}
