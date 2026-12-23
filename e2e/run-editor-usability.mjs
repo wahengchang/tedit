@@ -556,8 +556,9 @@ try {
   // 空鍵還原（F-004）：逐鍵 Backspace 清空 greeting → 點空白 → Save
   await page.locator('#layers-list .layer-row[data-id="txt_main"]').click();
   const varInputEmpty = page.locator('#props-body input[data-bind-var]');
-  // 點擊欄位中央的游標位置會隨平台字型改變，先移至字尾再逐字刪除。
-  await varInputEmpty.press('End');
+  // 點擊位置受字型影響，End 在 macOS 也可能只捲動畫面。明確定位游標，再以真實按鍵刪除。
+  await varInputEmpty.focus();
+  await varInputEmpty.evaluate((input) => input.setSelectionRange(input.value.length, input.value.length));
   for (let i = 0; i < 'greeting'.length; i++) {
     await page.keyboard.press('Backspace');
   }
