@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { PNG } from 'pngjs';
@@ -15,6 +16,32 @@ const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const SERVER = path.join(ROOT, 'dist', 'web', 'server.js');
 const CLI = path.join(ROOT, 'dist', 'cli', 'index.js');
 const designText = 'WEB-EDITED-TEXT';
+const suppliedText = 'FROM-CLI-DATA';
+
+function waitForServer(server, port, project) {
+  const expected = `tedit server: http://localhost:${port}(專案夾 ${path.resolve(project)})`;
+  return new Promise((resolve, reject) => {
+    const lines = createInterface({ input: server.stderr, crlfDelay: Infinity });
+    const timer = setTimeout(() => finish(new Error(`等待伺服器啟動逾時：${expected}`)), 10000);
+    function onExit(code, signal) {
+      finish(new Error(`伺服器啟動前結束：code=${code}, signal=${signal}`));
+    }
+    function finish(error) {
+      clearTimeout(timer);
+      server.off('error', finish);
+      server.off('exit', onExit);
+      lines.close();
+      server.stderr.resume(); // 繼續排空除錯訊息，避免阻塞子程序。
+      if (error) reject(error);
+      else resolve();
+    }
+    server.once('error', finish);
+    server.once('exit', onExit);
+    lines.on('line', line => {
+      if (line === expected) finish();
+    });
+  });
+}
 
 async function editAndSave(project) {
   // 避免借用已在執行的編輯器。等自己的 server 確認監聽後，才開啟專案。
@@ -24,10 +51,10 @@ async function editAndSave(project) {
   await new Promise(resolve => probe.close(resolve));
   const server = spawn(process.execPath, [SERVER, '--port', String(port), '--dir', project],
     { stdio: ['ignore', 'ignore', 'pipe'] });
+  const stopped = new Promise(resolve => server.once('close', resolve));
   let browser;
   try {
-    const [message] = await once(server.stderr, 'data', { signal: AbortSignal.timeout(10000) });
-    assert.ok(message.toString().includes(`http://localhost:${port}`), message.toString());
+    await waitForServer(server, port, project);
     browser = await chromium.launch();
     const page = await browser.newPage({ viewport: { width: 1400, height: 800 } });
     const errors = [];
@@ -51,7 +78,7 @@ async function editAndSave(project) {
     assert.deepEqual(errors, []);
   } finally {
     server.kill();
-    await browser?.close();
+    await Promise.all([stopped, browser?.close()]);
   }
 }
 
@@ -65,11 +92,9 @@ try {
   assert.equal(text.content, designText);
   assert.deepEqual(saved.bindings, [{ var: 'msg', element: text.id, prop: 'content', type: 'text' }]);
 
-  function render(name, yaml) {
-    const data = path.join(work, name + '.yaml');
+  function render(name, ...inputs) {
     const out = path.join(work, name + '.png');
-    writeFileSync(data, yaml);
-    execFileSync(process.execPath, [CLI, 'render', work, data, '-o', out], { timeout: 30000, stdio: 'pipe' });
+    execFileSync(process.execPath, [CLI, 'render', ...inputs, '-o', out], { timeout: 30000, stdio: 'pipe' });
     const png = PNG.sync.read(readFileSync(out));
     assert.equal(png.width, saved.canvas.width);
     assert.equal(png.height, saved.canvas.height);
@@ -77,11 +102,25 @@ try {
     return png.data;
   }
 
+  function renderBound(name, yaml) {
+    const data = path.join(work, name + '.yaml');
+    writeFileSync(data, yaml);
+    return render(name, work, data);
+  }
+
+  // 對照組沿用相同版面，直接寫入完整文字，不經變數替換。
+  function renderLiteral(name, content) {
+    const file = path.join(work, name + '.json');
+    const scene = { ...saved, elements: [{ ...text, content }], bindings: [] };
+    writeFileSync(file, JSON.stringify(scene));
+    return render(name, file);
+  }
+
   // 比較解碼後的 RGBA，排除 PNG 編碼或中繼資料差異。
-  const fallback = render('fallback', '{}\n');
-  const explicit = render('design', `msg: ${designText}\n`);
-  const changed = render('changed', 'msg: FROM-CLI-DATA\n');
-  assert.ok(fallback.equals(explicit), '缺少 msg 時應沿用編輯器的設計值');
+  const fallback = renderBound('fallback', '{}\n');
+  const changed = renderBound('changed', `msg: ${suppliedText}\n`);
+  assert.ok(fallback.equals(renderLiteral('design', designText)), '缺少 msg 時應顯示完整設計值');
+  assert.ok(changed.equals(renderLiteral('supplied', suppliedText)), '替換 msg 後應顯示完整輸入值');
   assert.ok(!fallback.equals(changed), '替換 msg 後應改變輸出像素');
   console.log(`ok    網頁新增文字、綁定、存檔 → CLI 出圖 ${saved.canvas.width}×${saved.canvas.height}，設計值與變數替換皆通過`);
 } finally {
