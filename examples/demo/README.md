@@ -38,7 +38,7 @@ node dist/cli/index.js render examples/demo/html-pricing -o out.png
 - `html` 直接寫入 HTML 字串，透過 iframe 的 `srcdoc` 顯示。
 - `src` 指向專案內的檔案，例如 `"src": "html/pricing.html"`。路徑從該專案的 `template.json` 所在資料夾算起。
 
-在編輯器選取圖層，按 **Edit HTML…** 即可邊改邊預覽。按 **Done** 會把內容改存為內嵌的 `html`，原本的 `src` 檔案會保留，但圖層不再連結它。若要保留連結，請直接修改檔案，再按 **⟳** 更新預覽。
+在編輯器選取圖層，按 **Edit HTML…** 即可邊改邊預覽。按 **Done** 會將圖層改為內嵌的 `html`，原本的 `src` 檔案會保留，但圖層不再連結它。關閉編輯器或用 CLI 出圖前，請再按 **Save**，將變更寫入 `template.json`。若要保留連結，請直接修改檔案，再按 **⟳** 更新預覽。
 
 這些範例只使用本地 HTML 和 CSS。tedit 的 iframe 允許 JavaScript，請只開啟可信任的內容。輸出的 PNG 是靜態圖片。
 
