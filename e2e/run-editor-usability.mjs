@@ -556,10 +556,12 @@ try {
   // 空鍵還原（F-004）：逐鍵 Backspace 清空 greeting → 點空白 → Save
   await page.locator('#layers-list .layer-row[data-id="txt_main"]').click();
   const varInputEmpty = page.locator('#props-body input[data-bind-var]');
-  await varInputEmpty.click();
-  for (let i = 0; i < 'greeting'.length + 2; i++) {
+  // 點擊欄位中央的游標位置會隨平台字型改變，先移至字尾再逐字刪除。
+  await varInputEmpty.press('End');
+  for (let i = 0; i < 'greeting'.length; i++) {
     await page.keyboard.press('Backspace');
   }
+  check('AC-2: 失焦前已逐鍵清空整個變數名', (await varInputEmpty.inputValue()) === '');
   await clickBlankCanvas();
   const resEmptyVar = await clickSaveAndWait();
   check('AC-2: 逐鍵清空變數名後失焦還原原鍵名 greeting', resEmptyVar.saved.bindings[0]?.var === 'greeting', JSON.stringify(resEmptyVar.saved.bindings));
