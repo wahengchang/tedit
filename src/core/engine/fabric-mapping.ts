@@ -172,7 +172,7 @@ function graphemeCount(obj: Textbox): number {
  * 用 setSelectionStyles 的「扁平 grapheme 索引」,換行/包行的行內座標由 fabric 自行換算,
  * 避開 Textbox styles + splitByGrapheme 的行索引地雷。索引越界(如綁定後內容變短)一律夾住。
  */
-function applyRuns(obj: Textbox, runs: TextRun[] | undefined): void {
+export function applyRuns(obj: Textbox, runs: TextRun[] | undefined): void {
   if (!runs || runs.length === 0) return;
   const n = graphemeCount(obj);
   for (const run of runs) {
@@ -191,7 +191,7 @@ function applyRuns(obj: Textbox, runs: TextRun[] | undefined): void {
  * fabric 逐字 styles → runs。逐 grapheme 讀 complete style,和元素級 color/fontWeight 比對,
  * 只把「有偏離」的相鄰 grapheme 收斂成區間。無偏離 → 不輸出 runs(保持往返相等)。
  */
-function extractRuns(obj: Textbox, baseColor: string, baseWeight: number): TextRun[] {
+export function extractRuns(obj: Textbox, baseColor: string, baseWeight: number): TextRun[] {
   const n = graphemeCount(obj);
   if (n === 0) return [];
   const styles = obj.getSelectionStyles(0, n, true);

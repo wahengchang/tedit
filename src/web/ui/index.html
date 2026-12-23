@@ -120,6 +120,14 @@
     .bind-toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; color: var(--accent); }
     .bind-toggle input { width: auto; }
     .bind-box .prop { padding: 8px 0 0; }
+    .bind-help { font-size: 11px; line-height: 1.4; color: var(--muted); margin-top: 6px; }
+    .bind-meta { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+    .bind-meta-label { font-size: 11px; color: var(--muted); }
+    .bind-val, .bind-example {
+      background: #161616; border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px;
+      font: 11px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #cfcfcf; margin: 0;
+      white-space: pre-wrap; word-break: break-word;
+    }
     /* 狀態列 */
     #statusbar {
       display: flex; align-items: center; gap: 14px; padding: 0 12px;
@@ -285,18 +293,31 @@
     #export-warn { font-size: 12px; margin-top: 6px; }
     .warn-keep { color: #e0a030; }
     .warn-strict { color: #e06060; }
+    #export-modal { align-items: flex-start; padding-top: clamp(24px, 7vh, 72px); padding-bottom: 24px; }
+    .unsaved-banner {
+      background: rgba(224, 160, 48, 0.12); border: 1px solid rgba(224, 160, 48, 0.45);
+      color: #f0c060; border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.45;
+      margin-bottom: 10px;
+    }
+    .unsaved-banner code { font: 11px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
     /* Download row */
     .dl-row { display: flex; align-items: center; gap: 10px; }
     .dl-row select {
+      flex: 0 0 auto; width: auto; min-width: 72px;
       font: inherit; color: var(--text); background: #1a1a1a; border: 1px solid var(--border);
       border-radius: 5px; padding: 6px 8px;
     }
     .dl-row button.primary {
+      flex: 0 0 auto;
       font: inherit; color: #fff; background: var(--accent); border: 1px solid var(--accent);
       border-radius: 6px; padding: 7px 16px; cursor: pointer;
     }
     .dl-row button:disabled { opacity: .6; cursor: default; }
-    #dl-status { font-size: 12px; color: var(--muted); white-space: pre-line; }
+    #dl-status {
+      display: block; margin-top: 6px; min-height: 18px;
+      font-size: 12px; color: var(--muted); white-space: pre-line;
+    }
+    #dl-status.warn-strict { color: #e06060; }
     /* U2:start page(模板首頁;無 ?template= 時顯示) */
     #start-page {
       position: fixed; inset: 0; z-index: 100; background: var(--bg);
@@ -471,6 +492,9 @@
         <button class="modal-close" data-close="export-modal">×</button>
       </div>
       <div class="modal-body">
+        <div id="export-unsaved" class="unsaved-banner" role="status" hidden>
+          <strong>Unsaved changes</strong> — Download PNG exports your current unsaved canvas without modifying <code>template.json</code>. The CLI command below reads the saved file on disk; click Save first to match.
+        </div>
         <div class="section-label">Variables (from bindings; fill values to apply)</div>
         <table class="vars"><thead><tr><th>Variable</th><th>Type</th><th>Value</th></tr></thead>
           <tbody id="export-vars"></tbody></table>
@@ -488,8 +512,8 @@
             <option value="3">3×</option>
           </select>
           <button id="download-btn" class="primary">Download PNG</button>
-          <span id="dl-status"></span>
         </div>
+        <div id="dl-status" role="status" aria-live="polite"></div>
       </div>
     </div>
   </div>

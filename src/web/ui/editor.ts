@@ -5,7 +5,7 @@
 //   saveScene() → 改 schema → loadScene() → 重選
 // 復用 M1 已驗證的 load/save 映射,中心 origin↔左上角換算交給映射層,絕不手刻數學。
 
-import type { Template, SceneElement, ImageElement } from '../../core/scene/types.js';
+import type { Template, SceneElement, ImageElement, TextRun } from '../../core/scene/types.js';
 import type { ProjectConfig, FontFaceSpec } from '../../core/project.js';
 import { buildFontRegistry, BUILTIN_FONTS } from '../../core/project.js';
 import type { EngineHandle } from '../../core/engine/browser-entry.js';
@@ -20,6 +20,21 @@ let fontReg: Record<string, FontFaceSpec[]> = {};
 // D23:一資料夾一專案一模板 → 沒有模板名;projectName 僅供顯示與出圖檔名(取自 project.json name)
 let projectName = 'template';
 let dirty = false;
+let savedSnapshot = '';
+let saveSeq = 0;
+let saveBtnTimer: ReturnType<typeof setTimeout> | undefined;
+
+// 屬性草稿與重入護欄(F-001~F-004):panel.innerHTML 重建期間禁止建立新草稿,非同步 commit 串列並捕獲錯誤
+let rebuildingProps = false;
+let pendingTextDraft: { elId: string; el: HTMLTextAreaElement; origRuns: TextRun[] } | null = null;
+let pendingVarDraft: { elId: string; el: HTMLInputElement; origVar: string } | null = null;
+let pendingPropCommit: Promise<void> = Promise.resolve();
+let propCommitInFlight = 0;
+let latestSelectIntent: string | null | undefined = undefined;
+
+// Export 對話框狀態世代計數與下載防重入
+let exportStateVersion = 0;
+let downloadInFlight = false;
 
 // U1:zoom 是純視圖縮放(fabric setZoom);設計尺寸在編輯器恆定。
 let zoom = 1;
@@ -66,10 +81,26 @@ const scene = (): Template => {
 async function commit(next: Template, selectId?: string) {
   await handle.loadScene(next, fontReg, '/');
   applyZoom(); // loadScene 重設 canvas 尺寸 → zoom 要重套
-  if (selectId) handle.selectById(selectId);
-  markDirty();
+  const finalSelect = latestSelectIntent !== undefined ? latestSelectIntent : selectId;
+  if (finalSelect) handle.selectById(finalSelect);
+  syncDirtyState();
   renderAll();
   recordHistory();
+}
+
+/** 串列排入非同步屬性 commit,並捕獲錯誤避免單次失敗污染後續存檔/匯出 */
+function enqueuePropCommit(task: () => Promise<void>) {
+  propCommitInFlight++;
+  pendingPropCommit = pendingPropCommit
+    .catch(() => {})
+    .then(task)
+    .catch((err) => {
+      console.error('Property commit failed:', err);
+    })
+    .finally(() => {
+      propCommitInFlight--;
+      if (propCommitInFlight === 0) latestSelectIntent = undefined;
+    });
 }
 
 // ---------- undo / redo(B1:場景快照堆疊;以 JSON 字串去重)----------
@@ -87,20 +118,30 @@ function recordHistory() {
   updateHistoryButtons();
 }
 
+function hasUnrecordedDraft(): boolean {
+  return (pendingTextDraft !== null || pendingVarDraft !== null) && JSON.stringify(scene()) !== history[histIndex];
+}
+
 async function applySnapshot(snap: string) {
   restoring = true;
-  const t = JSON.parse(snap) as Template;
-  designW = t.canvas.width; // 還原設計尺寸(canvas 尺寸也可能被 undo/redo)
-  designH = t.canvas.height;
-  await handle.loadScene(t, fontReg, '/');
-  applyZoom();
-  restoring = false;
-  markDirty();
+  pendingTextDraft = null;
+  pendingVarDraft = null;
+  try {
+    const t = JSON.parse(snap) as Template;
+    designW = t.canvas.width; // 還原設計尺寸(canvas 尺寸也可能被 undo/redo)
+    designH = t.canvas.height;
+    await handle.loadScene(t, fontReg, '/');
+    applyZoom();
+  } finally {
+    restoring = false;
+  }
+  syncDirtyState();
   renderAll();
   updateHistoryButtons();
 }
 
 function undo() {
+  if (hasUnrecordedDraft()) flushActivePropDraft();
   if (histIndex <= 0) return;
   histIndex--;
   void applySnapshot(history[histIndex]!);
@@ -115,7 +156,7 @@ function redo() {
 function updateHistoryButtons() {
   const u = document.getElementById('undo-btn') as HTMLButtonElement | null;
   const r = document.getElementById('redo-btn') as HTMLButtonElement | null;
-  if (u) u.disabled = histIndex <= 0;
+  if (u) u.disabled = histIndex <= 0 && !hasUnrecordedDraft();
   if (r) r.disabled = histIndex >= history.length - 1;
 }
 
@@ -181,16 +222,22 @@ async function init() {
   // 載入即「符合視窗」:大畫布(如 1920px)在 100% 會爆出工作區,fitZoom 縮到剛好放得下;
   // fitZoom 上限 100%,小畫布維持 1:1 不被放大。(loadScene 已把 canvas 設成 design)
   fitZoom();
+  savedSnapshot = JSON.stringify(scene());
 
   $('#tpl-name').textContent = projectName;
   $('#status-path').textContent = 'template.json';
   handle.onChange(renderAll);
-  // onChange 也在文字行內編輯後觸發 → 標記 dirty
-  handle.onChange(() => markDirty());
-  // undo/redo:畫布上「拖移結束」「文字編輯結束」也要進歷史(這兩個不走 commit())
+  // 僅實質內容變動才更新 dirty 與歷史(純選取/取消選取不算修改)
   const canvasOn = (handle.canvas as unknown as { on(e: string, cb: () => void): void }).on.bind(handle.canvas);
-  canvasOn('object:modified', () => recordHistory());
-  canvasOn('text:editing:exited', () => recordHistory());
+  canvasOn('object:modified', () => {
+    syncDirtyState();
+    recordHistory();
+  });
+  canvasOn('text:changed', () => syncDirtyState());
+  canvasOn('text:editing:exited', () => {
+    syncDirtyState();
+    recordHistory();
+  });
   recordHistory(); // 種子:初始狀態 = history[0]
   wireToolbar();
   wireProps();
@@ -565,10 +612,19 @@ function renderVarChip() {
   $('#var-count').textContent = String(scanVars(scene()).length);
 }
 
-function markDirty() {
-  if (dirty) return;
-  dirty = true;
-  $('#save-btn').textContent = 'Save *';
+function syncDirtyState() {
+  dirty = JSON.stringify(scene()) !== savedSnapshot;
+  const btn = $('#save-btn');
+  if (dirty) {
+    clearTimeout(saveBtnTimer);
+    saveBtnTimer = undefined;
+    btn.textContent = 'Save *';
+  } else if (btn.textContent !== 'Save ✓') {
+    btn.textContent = 'Save';
+  }
+  if ($('#export-modal').classList.contains('open')) {
+    renderExportUnsavedNotice();
+  }
 }
 
 // ---------- 圖層列表(含拖排改 z-order)----------
@@ -578,14 +634,31 @@ function renderLayers() {
   const list = $('#layers-list');
   const selected = selectedSceneId();
   const layers = handle.listLayers().slice().reverse(); // 上而下 = z-order 由高到低
+  if (layers.length === 0) {
+    list.innerHTML = '<div class="empty">(empty canvas)</div>';
+    return;
+  }
+  // 圖層順序與型別未變時原地切換 .selected,避免屬性 commit 在 mousedown→mouseup 間拆掉列節點
+  const existing = list.querySelectorAll<HTMLElement>('.layer-row');
+  if (
+    existing.length === layers.length &&
+    layers.every((l, i) => existing[i]?.dataset.id === l.id && existing[i]?.dataset.type === l.type)
+  ) {
+    existing.forEach((row) => row.classList.toggle('selected', row.dataset.id === selected));
+    return;
+  }
   list.innerHTML = '';
   for (const l of layers) {
     const row = document.createElement('div');
     row.className = 'layer-row' + (l.id === selected ? ' selected' : '');
     row.draggable = true;
     row.dataset.id = l.id;
+    row.dataset.type = l.type;
     row.innerHTML = `<span class="layer-icon">${TYPE_ICON[l.type] ?? '?'}</span><span class="layer-id">${l.id}</span>`;
-    row.onclick = () => handle.selectById(l.id);
+    row.onclick = () => {
+      if (propCommitInFlight > 0) latestSelectIntent = l.id;
+      handle.selectById(l.id);
+    };
     row.addEventListener('dragstart', () => (dragId = l.id));
     row.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -599,7 +672,6 @@ function renderLayers() {
     });
     list.appendChild(row);
   }
-  if (layers.length === 0) list.innerHTML = '<div class="empty">(empty canvas)</div>';
 }
 
 /** 把 dragId 移到 targetId 在顯示列表中的位置(顯示為 z 高→低,需轉回 elements 的低→高) */
@@ -626,7 +698,86 @@ function selectedSceneId(): string | null {
   return cropEditId ?? handle.selectedId();
 }
 
+function bindUncheckedHelp(vtype: 'text' | 'image'): string {
+  const noun = vtype === 'text' ? 'text' : 'image';
+  return `Make this ${noun} replaceable at Export or CLI. Rendering with a new value won't change your saved template. Save to use this key from the CLI.`;
+}
+
+function formatBindDefault(val: string): string {
+  return val === '' ? '(empty)' : val;
+}
+
+function formatBindExample(vtype: 'text' | 'image', varName: string, defaultVal: string): string {
+  if (vtype === 'image') {
+    const sample = defaultVal === 'images/alt.png' ? 'images/other.png' : 'images/alt.png';
+    return `${varName}: ${sample}`;
+  }
+  const sample = defaultVal === 'New text' ? 'Updated text' : 'New text';
+  return `${varName}: ${yamlScalar(sample)}`;
+}
+
+function updateBindPreviewDom(elId: string, nextContent?: string, nextVar?: string) {
+  const panel = $('#props-body');
+  const defEl = panel.querySelector<HTMLElement>('[data-bind-default]');
+  const exEl = panel.querySelector<HTMLElement>('[data-bind-example]');
+  if (!defEl && !exEl) return;
+  const s = scene();
+  const el = s.elements.find((x) => x.id === elId);
+  if (!el || (el.type !== 'text' && el.type !== 'image')) return;
+  const defaultVal = nextContent !== undefined ? nextContent : (el.type === 'text' ? el.content : el.src);
+  const varName = nextVar !== undefined ? nextVar : (bindingFor(s, elId)?.var ?? '');
+  if (defEl && defEl.dataset.elId === elId) {
+    defEl.textContent = formatBindDefault(defaultVal);
+  }
+  if (exEl && exEl.dataset.elId === elId && varName) {
+    exEl.textContent = formatBindExample(el.type, varName, defaultVal);
+  }
+}
+
+function setPropsHtml(panel: HTMLElement, markup: string) {
+  rebuildingProps = true;
+  try {
+    panel.innerHTML = markup;
+  } finally {
+    rebuildingProps = false;
+  }
+}
+
+function flushActivePropDraft() {
+  const textDraft = pendingTextDraft;
+  const varDraft = pendingVarDraft;
+  pendingTextDraft = null;
+  pendingVarDraft = null;
+
+  if (textDraft) {
+    handle.setTextContent(textDraft.elId, textDraft.el.value, textDraft.origRuns);
+    syncDirtyState();
+    recordHistory();
+  }
+  if (varDraft) {
+    const trimmed = varDraft.el.value.trim();
+    const s = scene();
+    const nextBindings = structuredClone(s.bindings);
+    const b = nextBindings.find((x) => x.element === varDraft.elId);
+    if (b) {
+      if (trimmed === '') {
+        b.var = varDraft.origVar;
+        varDraft.el.value = varDraft.origVar;
+      } else {
+        b.var = trimmed;
+      }
+      handle.setBindings(nextBindings);
+      updateBindPreviewDom(varDraft.elId, undefined, b.var);
+    }
+    renderBadges();
+    renderVarChip();
+    syncDirtyState();
+    recordHistory();
+  }
+}
+
 function renderProps() {
+  if (!restoring) flushActivePropDraft();
   const panel = $('#props-body');
   const el = selectedElement();
   if (!el) {
@@ -653,15 +804,16 @@ function renderProps() {
       .map(([v, label]) => `<option value="${v}">${label}</option>`)
       .join('')}</select></label>`;
     h += `<div class="prop"><span></span><small style="color:var(--muted)">Select nothing to edit the canvas</small></div>`;
-    panel.innerHTML = h;
+    setPropsHtml(panel, h);
     return;
   }
+  const eid = escapeHtml(el.id);
   const numF = (label: string, key: string, val: number) =>
-    `<label class="prop"><span>${label}</span><input data-k="${key}" type="number" value="${Math.round(val)}"></label>`;
+    `<label class="prop"><span>${label}</span><input data-k="${key}" data-el-id="${eid}" type="number" value="${Math.round(val)}"></label>`;
   const colorF = (label: string, key: string, val: string) =>
-    `<label class="prop"><span>${label}</span><input data-k="${key}" data-color="1" type="color" value="${toHex(val)}"></label>`;
+    `<label class="prop"><span>${label}</span><input data-k="${key}" data-el-id="${eid}" data-color="1" type="color" value="${toHex(val)}"></label>`;
   const selF = (label: string, key: string, val: string, opts: string[]) =>
-    `<label class="prop"><span>${label}</span><select data-k="${key}">${opts
+    `<label class="prop"><span>${label}</span><select data-k="${key}" data-el-id="${eid}">${opts
       .map((o) => `<option ${o === val ? 'selected' : ''}>${o}</option>`)
       .join('')}</select></label>`;
   // 字重下拉:選項帶 numeric value;非清單內的自訂字重會被前置保留(不靜默掉成 Regular)
@@ -669,7 +821,7 @@ function renderProps() {
     const std: [number, string][] = [[400, 'Regular'], [500, 'Medium'], [600, 'SemiBold'], [700, 'Bold']];
     const opts = std.map(([w, name]) => ({ w, name: `${name} (${w})` }));
     if (!opts.some((o) => o.w === val)) opts.unshift({ w: val, name: `Custom (${val})` });
-    return `<label class="prop"><span>${label}</span><select data-k="fontWeight">${opts
+    return `<label class="prop"><span>${label}</span><select data-k="fontWeight" data-el-id="${eid}">${opts
       .map((o) => `<option value="${o.w}" ${o.w === val ? 'selected' : ''}>${o.name}</option>`)
       .join('')}</select></label>`;
   };
@@ -681,7 +833,7 @@ function renderProps() {
   html += numF('Rotation', 'rotation', el.rotation);
 
   if (el.type === 'text') {
-    html += `<label class="prop col"><span>Content</span><textarea data-k="content" rows="3">${escapeHtml(el.content)}</textarea></label>`;
+    html += `<label class="prop col"><span>Content</span><textarea data-k="content" data-el-id="${eid}" rows="3">${escapeHtml(el.content)}</textarea></label>`;
     html += numF('Size', 'fontSize', el.fontSize);
     html += selF('Font', 'fontFamily', el.fontFamily, fontFamilies());
     html += weightF('Weight', el.fontWeight ?? 400);
@@ -689,8 +841,8 @@ function renderProps() {
     html += colorF('Color', 'color', el.color);
     // 逐字樣式(PR2):雙擊文字選一段 → 套色 / 字重到那段
     html += `<div class="prop col"><span>Per-word style</span><span style="display:flex;gap:6px;width:100%;align-items:center">` +
-      `<input data-run-color type="color" value="#7c3aed" title="Apply colour to selection">` +
-      `<select data-run-weight title="Apply weight to selection"><option value="">Weight…</option><option value="400">Regular</option><option value="500">Medium</option><option value="600">SemiBold</option><option value="700">Bold</option></select>` +
+      `<input data-run-color data-el-id="${eid}" type="color" value="#7c3aed" title="Apply colour to selection">` +
+      `<select data-run-weight data-el-id="${eid}" title="Apply weight to selection"><option value="">Weight…</option><option value="400">Regular</option><option value="500">Medium</option><option value="600">SemiBold</option><option value="700">Bold</option></select>` +
       `</span></div>`;
     html += `<div class="prop"><span></span><small style="color:var(--muted)">Double-click the text, select a word, then pick a colour / weight.</small></div>`;
   } else if (el.type === 'image') {
@@ -705,9 +857,9 @@ function renderProps() {
   } else {
     // html 元素(D22):畫布上顯示即時渲染預覽(可拖/縮放);內容貼上(inline)或本地檔路徑
     if (typeof el.src === 'string') {
-      html += `<label class="prop"><span>HTML file</span><input data-k="src" type="text" value="${escapeHtml(el.src)}"></label>`;
+      html += `<label class="prop"><span>HTML file</span><input data-k="src" data-el-id="${eid}" type="text" value="${escapeHtml(el.src)}"></label>`;
     } else {
-      html += `<label class="prop col"><span>HTML code (paste full snippet)</span><textarea data-k="html" rows="6">${escapeHtml(el.html ?? '')}</textarea></label>`;
+      html += `<label class="prop col"><span>HTML code (paste full snippet)</span><textarea data-k="html" data-el-id="${eid}" rows="6">${escapeHtml(el.html ?? '')}</textarea></label>`;
     }
     html += `<div class="prop"><span></span><span style="display:flex;gap:6px;width:100%">` +
       `<button type="button" class="prop-edit-btn" data-html-edit="1" style="flex:1">✎ Edit HTML…</button>` +
@@ -716,19 +868,28 @@ function renderProps() {
     html += `<div class="prop"><span></span><small style="color:var(--muted)">Live preview on canvas · pure HTML/CSS/JS, transparent body, self-contained assets</small></div>`;
   }
 
-  // 綁定區(S04:面板開關 + 變數名);僅 text.content / image.src 可綁
+  // 綁定區(S04:面板開關 + 變數名 + 白話說明/預設值/替換範例);僅 text.content / image.src 可綁
   const spec = bindSpec(el.type);
   if (spec) {
     const b = bindingFor(scene(), el.id);
     html += `<div class="bind-box">
-      <label class="bind-toggle"><input type="checkbox" data-bind-toggle="1" ${b ? 'checked' : ''}>
+      <label class="bind-toggle"><input type="checkbox" data-bind-toggle="1" data-el-id="${eid}" ${b ? 'checked' : ''}>
         <span>Bind variable (${spec.prop})</span></label>`;
     if (b) {
-      html += `<label class="prop"><span>Variable</span><input data-bind-var="1" type="text" value="${escapeHtml(b.var)}"></label>`;
+      const defaultVal = el.type === 'text' ? el.content : (el.type === 'image' ? el.src : '');
+      html += `<label class="prop"><span>Variable</span><input data-bind-var="1" data-el-id="${eid}" type="text" value="${escapeHtml(b.var)}"></label>`;
+      html += `<div class="bind-help">Rendering with a new value won't change your saved template. Save to use this key from the CLI.</div>`;
+      html += `<div class="bind-meta"><span class="bind-meta-label">Default (when omitted)</span>` +
+        `<div class="bind-val" data-bind-default="1" data-el-id="${eid}">${escapeHtml(formatBindDefault(defaultVal))}</div></div>`;
+      html += `<div class="bind-meta"><span class="bind-meta-label">Example override (Export / data.yaml)</span>` +
+        `<pre class="bind-example" data-bind-example="1" data-el-id="${eid}">${escapeHtml(formatBindExample(spec.vtype, b.var, defaultVal))}</pre>` +
+        `<div class="bind-help">Leave empty at export to fall back to the default above.</div></div>`;
+    } else {
+      html += `<div class="bind-help">${escapeHtml(bindUncheckedHelp(spec.vtype))}</div>`;
     }
     html += `</div>`;
   }
-  panel.innerHTML = html;
+  setPropsHtml(panel, html);
 }
 
 /** 哪個屬性可綁(v1:text.content、image.src);shape 不可綁 */
@@ -749,30 +910,26 @@ function uniqueVar(s: Template): string {
   return 'var' + i;
 }
 
-async function toggleBinding(id: string, on: boolean) {
+function toggleBinding(id: string, on: boolean) {
   const s = scene();
   const el = s.elements.find((e) => e.id === id);
   if (!el) return;
   const spec = bindSpec(el.type);
   if (!spec) return;
+  const nextBindings = structuredClone(s.bindings);
   if (on) {
-    if (!s.bindings.some((b) => b.element === id)) {
-      s.bindings.push({ var: uniqueVar(s), element: id, prop: spec.prop, type: spec.vtype });
+    if (!nextBindings.some((b) => b.element === id)) {
+      nextBindings.push({ var: uniqueVar(s), element: id, prop: spec.prop, type: spec.vtype });
     }
   } else {
-    s.bindings = s.bindings.filter((b) => b.element !== id);
+    for (let i = nextBindings.length - 1; i >= 0; i--) {
+      if (nextBindings[i]!.element === id) nextBindings.splice(i, 1);
+    }
   }
-  await commit(s, id);
-}
-
-async function setBindingVar(id: string, name: string) {
-  const trimmed = name.trim();
-  if (!trimmed) return; // 空名忽略,保留原值
-  const s = scene();
-  const b = s.bindings.find((x) => x.element === id);
-  if (!b) return;
-  b.var = trimmed;
-  await commit(s, id);
+  handle.setBindings(nextBindings);
+  syncDirtyState();
+  renderAll();
+  recordHistory();
 }
 
 // 畫布角標(S04;僅 UI 覆蓋,不進場景)。無縮放,schema 座標 == #stage 內 px
@@ -799,10 +956,123 @@ function fontFamilies(): string[] {
   return [...new Set([...BUILTIN_FONTS.map((f) => f.family), ...config.fonts.map((f) => f.family)])];
 }
 
+function ensureTextDraft(ta: HTMLTextAreaElement) {
+  const elId = ta.dataset.elId ?? handle.selectedId();
+  if (!elId) return;
+  if (pendingTextDraft && pendingTextDraft.el === ta && pendingTextDraft.elId === elId) return;
+  pendingTextDraft = {
+    elId,
+    el: ta,
+    origRuns: handle.getTextRuns(elId) ?? [],
+  };
+}
+
+function syncTextDraftLive(ta: HTMLTextAreaElement) {
+  ensureTextDraft(ta);
+  if (!pendingTextDraft || pendingTextDraft.el !== ta) return;
+  handle.setTextContent(pendingTextDraft.elId, ta.value, pendingTextDraft.origRuns);
+  syncDirtyState();
+  updateBindPreviewDom(pendingTextDraft.elId, ta.value);
+  updateHistoryButtons();
+}
+
+function ensureVarDraft(inp: HTMLInputElement) {
+  const elId = inp.dataset.elId ?? handle.selectedId();
+  if (!elId) return;
+  if (pendingVarDraft && pendingVarDraft.el === inp && pendingVarDraft.elId === elId) return;
+  const origVar = bindingFor(scene(), elId)?.var ?? '';
+  pendingVarDraft = { elId, el: inp, origVar };
+}
+
+function syncVarDraftLive(inp: HTMLInputElement) {
+  ensureVarDraft(inp);
+  if (!pendingVarDraft || pendingVarDraft.el !== inp) return;
+  const trimmed = inp.value.trim();
+  if (!trimmed) {
+    updateBindPreviewDom(pendingVarDraft.elId, undefined, pendingVarDraft.origVar);
+    return;
+  }
+  const s = scene();
+  const nextBindings = structuredClone(s.bindings);
+  const b = nextBindings.find((x) => x.element === pendingVarDraft!.elId);
+  if (!b) return;
+  b.var = trimmed;
+  handle.setBindings(nextBindings);
+  renderBadges();
+  renderVarChip();
+  updateBindPreviewDom(pendingVarDraft.elId, undefined, trimmed);
+  syncDirtyState();
+  updateHistoryButtons();
+}
+
 function wireProps() {
   const panel = $('#props-body');
-  const onEdit = (e: Event) => void applyPropEdit(e);
-  panel.addEventListener('change', onEdit);
+  panel.addEventListener('compositionstart', (e) => {
+    if (rebuildingProps) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLTextAreaElement && target.dataset.k === 'content') {
+      ensureTextDraft(target);
+    } else if (target instanceof HTMLInputElement && target.dataset.bindVar) {
+      ensureVarDraft(target);
+    }
+  });
+  panel.addEventListener('compositionend', (e) => {
+    if (rebuildingProps) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLTextAreaElement && target.dataset.k === 'content') {
+      syncTextDraftLive(target);
+    } else if (target instanceof HTMLInputElement && target.dataset.bindVar) {
+      syncVarDraftLive(target);
+    }
+  });
+  panel.addEventListener('input', (e) => {
+    if (rebuildingProps) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const composing = e instanceof InputEvent && e.isComposing;
+    if (target instanceof HTMLTextAreaElement && target.dataset.k === 'content') {
+      ensureTextDraft(target);
+      if (composing) return;
+      syncTextDraftLive(target);
+    } else if (target instanceof HTMLInputElement && target.dataset.bindVar) {
+      ensureVarDraft(target);
+      if (composing) return;
+      syncVarDraftLive(target);
+    }
+  });
+  panel.addEventListener('focusout', (e) => {
+    if (rebuildingProps) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLTextAreaElement && target.dataset.k === 'content') {
+      if (pendingTextDraft && pendingTextDraft.el === target) {
+        flushActivePropDraft();
+      }
+    } else if (target instanceof HTMLInputElement && target.dataset.bindVar) {
+      if (pendingVarDraft && pendingVarDraft.el === target) {
+        flushActivePropDraft();
+      }
+    }
+  });
+  panel.addEventListener('change', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLTextAreaElement && target.dataset.k === 'content') {
+      if (rebuildingProps) return;
+      ensureTextDraft(target);
+      flushActivePropDraft();
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.dataset.bindVar) {
+      if (rebuildingProps) return;
+      ensureVarDraft(target);
+      flushActivePropDraft();
+      return;
+    }
+    applyPropEdit(e);
+  });
   // html 圖層「✎ Edit HTML…」→ 開 Modal;「⟳」→ 強制重畫該層預覽
   panel.addEventListener('click', (e) => {
     const ds = (e.target as HTMLElement)?.dataset;
@@ -1189,25 +1459,29 @@ async function commitHtmlEdit() {
   closeModal('html-modal');
 }
 
-async function applyPropEdit(e: Event) {
+function applyPropEdit(e: Event) {
   const input = e.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
   // 畫布(文件)屬性:沒選元素時編輯;先於元素分支處理
   if (input.dataset.canvasPreset !== undefined) {
     const [w, h] = input.value.split('x').map(Number);
-    if (w && h) await setCanvasSize(w, h);
+    if (w && h) enqueuePropCommit(() => setCanvasSize(w, h));
     return;
   }
   if (input.dataset.canvas) {
-    const c = scene().canvas;
-    if (input.dataset.canvas === 'width') await setCanvasSize(Number(input.value), c.height);
-    else if (input.dataset.canvas === 'height') await setCanvasSize(c.width, Number(input.value));
-    else if (input.dataset.canvas === 'background') await setCanvasBg(input.value);
+    const canvasKey = input.dataset.canvas;
+    const rawVal = input.value;
+    enqueuePropCommit(async () => {
+      const c = scene().canvas;
+      if (canvasKey === 'width') await setCanvasSize(Number(rawVal), c.height);
+      else if (canvasKey === 'height') await setCanvasSize(c.width, Number(rawVal));
+      else if (canvasKey === 'background') await setCanvasBg(rawVal);
+    });
     return;
   }
 
-  const id = handle.selectedId();
-  if (!id) return;
+  const targetId = input.dataset.elId ?? handle.selectedId();
+  if (!targetId) return;
   // 逐字樣式(PR2):套用到目前文字編輯態的選取範圍;活在 fabric 物件上,存檔時讀成 runs
   if (input.dataset.runColor !== undefined || input.dataset.runWeight !== undefined) {
     const style: { color?: string; fontWeight?: number } =
@@ -1219,29 +1493,34 @@ async function applyPropEdit(e: Event) {
     if (input.dataset.runWeight !== undefined) (input as HTMLSelectElement).selectedIndex = 0; // 重置回 "Weight…"
     if (Object.keys(style).length === 0) return;
     const applied = handle.applyRunStyle(style);
-    if (applied) markDirty();
-    else $('#status-sel').textContent = 'Double-click the text and select a word first, then apply per-word style.';
+    if (applied) {
+      syncDirtyState();
+      recordHistory();
+    } else {
+      $('#status-sel').textContent = 'Double-click the text and select a word first, then apply per-word style.';
+    }
     return;
   }
-  // 綁定控制先處理
+  // 綁定開關走同步 setBindings
   if (input.dataset.bindToggle) {
-    await toggleBinding(id, (input as HTMLInputElement).checked);
-    return;
-  }
-  if (input.dataset.bindVar) {
-    await setBindingVar(id, input.value);
+    if (rebuildingProps) return;
+    toggleBinding(targetId, (input as HTMLInputElement).checked);
     return;
   }
   const key = input.dataset.k as keyof SceneElement | undefined;
   if (!key) return;
-  const s = scene();
-  const el = s.elements.find((x) => x.id === id);
-  if (!el) return;
   const numericKeys = ['x', 'y', 'width', 'height', 'rotation', 'fontSize', 'fontWeight', 'strokeWidth'];
   const val: string | number = numericKeys.includes(key) ? Number(input.value) : input.value;
-  // 直接改 schema 欄位,reload 走映射層(origin/裁切換算由映射層負責)
-  (el as unknown as Record<string, string | number>)[key] = val;
-  await commit(s, id);
+  const wasRebuilding = rebuildingProps;
+  // enqueuePropCommit 走 Promise microtask,確保在 Fabric mousedown / innerHTML 堆疊結束後才執行 loadScene
+  enqueuePropCommit(async () => {
+    const s = scene();
+    const el = s.elements.find((x) => x.id === targetId);
+    if (!el) return;
+    (el as unknown as Record<string, string | number>)[key] = val;
+    const keepSel = wasRebuilding ? (handle.selectedId() ?? undefined) : (handle.selectedId() ?? targetId);
+    await commit(s, keepSel);
+  });
 }
 
 // ---------- 畫布(文件)尺寸 / 背景 ----------
@@ -1483,12 +1762,25 @@ function wireKeyboard() {
       else if (!typing) handle.deselect(); // 文字編輯中讓 fabric 自行退出,不搶著取消選取
       return;
     }
-    if (typing) return; // 正在輸入(含 fabric 文字編輯的隱藏 textarea)→ 不攔截
 
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
-    // ⌘/Ctrl 系列(modal 開著也允許,如 ⌘S)
-    if (mod && key === 's') { e.preventDefault(); void save(); return; }
+    // ⌘/Ctrl+S:一律阻止瀏覽器另存網頁;輸入態僅對即時同步欄位與畫布行內編輯存檔(F-007)
+    if (mod && key === 's') {
+      e.preventDefault();
+      const active = document.activeElement;
+      const canSaveWhileTyping =
+        !typing ||
+        (active instanceof HTMLElement &&
+          (active.matches('#props-body textarea[data-k="content"]') ||
+            active.matches('#props-body input[data-bind-var]') ||
+            active.matches('textarea[data-fabric="textarea"]')));
+      if (canSaveWhileTyping) void save();
+      return;
+    }
+    if (typing) return; // 正在輸入(含 fabric 文字編輯的隱藏 textarea)→ 不攔截
+
+    // ⌘/Ctrl 系列(modal 開著也允許)
     if (mod && key === 'd') { e.preventDefault(); void duplicateSelected(); return; }
     if (mod && key === 'c') { e.preventDefault(); copySelected(); return; }
     if (mod && key === 'x') { e.preventDefault(); void cutSelected(); return; }
@@ -1527,7 +1819,11 @@ function wireKeyboard() {
 
 // ---------- 存檔 ----------
 async function save() {
+  flushActivePropDraft();
+  await pendingPropCommit;
+  const reqId = ++saveSeq;
   const s = scene();
+  const sentSnap = JSON.stringify(s);
   try {
     await api('/api/template', {
       method: 'PUT',
@@ -1539,9 +1835,19 @@ async function save() {
     alert(`Save failed:\n${String(e)}`);
     return;
   }
-  dirty = false;
-  $('#save-btn').textContent = 'Save ✓';
-  setTimeout(() => ($('#save-btn').textContent = 'Save'), 1200);
+  if (reqId === saveSeq) {
+    savedSnapshot = sentSnap;
+  }
+  syncDirtyState();
+  if (!dirty) {
+    clearTimeout(saveBtnTimer);
+    $('#save-btn').textContent = 'Save ✓';
+    saveBtnTimer = setTimeout(() => {
+      saveBtnTimer = undefined;
+      if (!dirty) $('#save-btn').textContent = 'Save';
+    }, 1200);
+  }
+  renderExportUnsavedNotice();
 }
 
 // ---------- 小工具 ----------
@@ -1579,10 +1885,11 @@ function openModal(id: string) {
   $(`#${id}`).classList.add('open');
 }
 function closeModal(id: string) {
+  if (id === 'export-modal') exportStateVersion++;
   $(`#${id}`).classList.remove('open');
 }
 function closeAllModals() {
-  document.querySelectorAll('.modal-backdrop.open').forEach((m) => m.classList.remove('open'));
+  document.querySelectorAll<HTMLElement>('.modal-backdrop.open').forEach((m) => closeModal(m.id));
 }
 
 function wireModals() {
@@ -1592,18 +1899,24 @@ function wireModals() {
   });
   document.querySelectorAll<HTMLElement>('.modal-backdrop').forEach((bd) => {
     bd.addEventListener('click', (e) => {
-      if (e.target === bd) bd.classList.remove('open');
+      if (e.target === bd) closeModal(bd.id);
     });
   });
   // 開啟入口
   $('#doc-btn').onclick = () => openDocModal();
   $('#doc-modal').addEventListener('change', (e) => void applyDocEdit(e));
   $('#tpl-chip').onclick = () => void openSaveModal();
-  $('#export-btn').onclick = () => openExportModal();
-  $('#var-chip').onclick = () => openExportModal();
+  $('#export-btn').onclick = () => void openExportModal();
+  $('#var-chip').onclick = () => void openExportModal();
   // 動作
   $('#save-confirm').onclick = () => void saveFromModal();
-  $('#strict-toggle').addEventListener('change', renderExportPreview);
+  $('#strict-toggle').addEventListener('change', () => {
+    markExportInputsChanged();
+    renderExportPreview();
+  });
+  $('#dl-scale').addEventListener('change', () => {
+    markExportInputsChanged();
+  });
   $('#download-btn').onclick = () => void downloadPng();
   $('#he-done').onclick = () => void commitHtmlEdit();
 }
@@ -1697,10 +2010,30 @@ function wireInlineCrop() {
   });
 }
 
+function clearDownloadStatus() {
+  const statusEl = $('#dl-status');
+  statusEl.textContent = '';
+  statusEl.className = '';
+  statusEl.style.color = '';
+}
+
+function markExportInputsChanged() {
+  exportStateVersion++;
+  if (!downloadInFlight) clearDownloadStatus();
+}
+
+function renderExportUnsavedNotice() {
+  $('#export-unsaved').hidden = !dirty;
+}
+
 // 網頁直接出圖下載:POST 目前場景(含填入的變數值)→ server 子行程跑 CLI render → 回 PNG blob
 async function downloadPng() {
+  if (downloadInFlight) return;
+  flushActivePropDraft();
+  await pendingPropCommit;
   const btn = $('#download-btn') as HTMLButtonElement;
   const statusEl = $('#dl-status');
+  const reqVersion = exportStateVersion;
   const scale = Number(($('#dl-scale') as HTMLSelectElement).value) || 2;
   const strict = ($('#strict-toggle') as HTMLInputElement).checked;
   const data: Record<string, string> = {};
@@ -1711,6 +2044,7 @@ async function downloadPng() {
       if (v) data[inp.dataset.exportVar!] = v;
     });
 
+  downloadInFlight = true;
   btn.disabled = true;
   statusEl.className = '';
   statusEl.style.color = 'var(--muted)';
@@ -1722,13 +2056,18 @@ async function downloadPng() {
       body: JSON.stringify({ scene: scene(), data, strict, scale }),
     });
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
-        error?: string;
-        hint?: string;
-        action?: string;
-      };
-      statusEl.className = 'warn-strict';
-      statusEl.textContent = formatDownloadError(err.error ?? `HTTP ${res.status}`, err.hint, err.action);
+      if (reqVersion === exportStateVersion) {
+        const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
+          error?: string;
+          hint?: string;
+          action?: string;
+        };
+        statusEl.className = 'warn-strict';
+        statusEl.style.color = '';
+        statusEl.textContent = formatDownloadError(err.error ?? `HTTP ${res.status}`, err.hint, err.action);
+      } else {
+        clearDownloadStatus();
+      }
       return;
     }
     const blob = await res.blob();
@@ -1740,12 +2079,23 @@ async function downloadPng() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    statusEl.style.color = 'var(--muted)';
-    statusEl.textContent = 'Downloaded ✓';
+    if (reqVersion === exportStateVersion) {
+      statusEl.className = '';
+      statusEl.style.color = 'var(--muted)';
+      statusEl.textContent = 'Downloaded ✓';
+    } else {
+      clearDownloadStatus();
+    }
   } catch (e) {
-    statusEl.className = 'warn-strict';
-    statusEl.textContent = `Failed: ${String(e)}`;
+    if (reqVersion === exportStateVersion) {
+      statusEl.className = 'warn-strict';
+      statusEl.style.color = '';
+      statusEl.textContent = `Failed: ${String(e)}`;
+    } else {
+      clearDownloadStatus();
+    }
   } finally {
+    downloadInFlight = false;
     btn.disabled = false;
   }
 }
@@ -1789,8 +2139,14 @@ function formatHistoryStamp(ts: string): string {
 }
 
 // ---------- Export PNG / Render modal(唯讀示意:變數表 + YAML + CLI;與 mockup 誠實一致)----------
-function openExportModal() {
+async function openExportModal() {
+  flushActivePropDraft();
+  await pendingPropCommit;
+  syncDirtyState();
+  renderExportUnsavedNotice();
   renderExportVars();
+  exportStateVersion++;
+  if (!downloadInFlight) clearDownloadStatus();
   openModal('export-modal');
 }
 
@@ -1799,7 +2155,7 @@ function renderExportVars() {
   const tbody = $('#export-vars');
   if (vars.length === 0) {
     tbody.innerHTML =
-      '<tr><td colspan="3" style="color:var(--muted)">(no bound variables — enable "Bind variable" in Properties)</td></tr>';
+      '<tr><td colspan="3" style="color:var(--muted)">(no bound variables — select a text or image layer and enable "Bind variable" in Properties)</td></tr>';
     renderExportPreview();
     return;
   }
@@ -1807,10 +2163,15 @@ function renderExportVars() {
     .map(
       (v) =>
         `<tr><td>{${escapeHtml(v.var)}}</td><td>${v.type}</td>` +
-        `<td><input data-export-var="${escapeHtml(v.var)}" type="text" placeholder="design value: ${escapeHtml(v.locations[0]?.designValue ?? '')}"></td></tr>`,
+        `<td><input data-export-var="${escapeHtml(v.var)}" type="text" placeholder="default: ${escapeHtml(v.locations[0]?.designValue ?? '')}"></td></tr>`,
     )
     .join('');
-  tbody.querySelectorAll('input[data-export-var]').forEach((inp) => inp.addEventListener('input', renderExportPreview));
+  tbody.querySelectorAll('input[data-export-var]').forEach((inp) =>
+    inp.addEventListener('input', () => {
+      markExportInputsChanged();
+      renderExportPreview();
+    }),
+  );
   renderExportPreview();
 }
 
