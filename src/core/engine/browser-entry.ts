@@ -2,9 +2,9 @@
 // 對頁面暴露 window.teditEngine;渲染完成信號 = window.__renderDone(守門後才置真)。
 
 import { Canvas, StaticCanvas, Pattern, Textbox, type FabricObject } from 'fabric';
-import type { Template, SceneElement } from '../scene/types.js';
+import type { Template, SceneElement, TextRun, Binding } from '../scene/types.js';
 import type { FontFaceSpec } from '../project.js';
-import { load, save } from './fabric-mapping.js';
+import { load, save, applyRuns, extractRuns } from './fabric-mapping.js';
 import { loadFont, markRenderStart, markRenderDone } from './gate.js';
 import { renderLayers } from './compositor.js';
 
@@ -41,6 +41,15 @@ export interface EngineHandle {
    * 樣式活在 fabric 物件上,saveScene 時由映射層讀回成 runs。
    */
   applyRunStyle(style: { color?: string; fontWeight?: number }): boolean;
+  /** 編輯器:讀取指定文字圖層目前的逐字樣式(runs);無偏離時回傳 undefined */
+  getTextRuns(id: string): TextRun[] | undefined;
+  /**
+   * 編輯器:同步更新指定文字圖層內容(不走 loadScene 重建畫布,維持頂邊對齊並保留/夾限逐字樣式)。
+   * 僅 'edit' 模式有效;'view'/headless 路徑永不呼叫。
+   */
+  setTextContent(id: string, content: string, baseRuns?: TextRun[]): boolean;
+  /** 編輯器:同步更新場景 bindings(僅 'edit' 模式有效) */
+  setBindings(bindings: Binding[]): void;
 }
 
 function teditId(obj: FabricObject): string | undefined {
@@ -171,6 +180,51 @@ function boot(mode: 'edit' | 'view', container: HTMLElement): EngineHandle {
       tb.setSelectionStyles(patch, start, end);
       canvas.requestRenderAll();
       return true;
+    },
+    getTextRuns(id) {
+      if (!(canvas instanceof Canvas)) return undefined;
+      const obj = canvas.getObjects().find((o) => teditId(o) === id);
+      if (!obj || !(obj instanceof Textbox)) return undefined;
+      const fw = Number(obj.fontWeight);
+      const baseWeight = Number.isFinite(fw) ? fw : 400;
+      const runs = extractRuns(obj, obj.fill as string, baseWeight);
+      return runs.length > 0 ? runs : undefined;
+    },
+    setTextContent(id, content, baseRuns) {
+      if (!(canvas instanceof Canvas)) return false;
+      const obj = canvas.getObjects().find((o) => teditId(o) === id);
+      if (!obj || !(obj instanceof Textbox)) return false;
+      const tb = obj as Textbox & { isEditing?: boolean };
+      if (tb.text === content) return false;
+      if (tb.isEditing) tb.exitEditing();
+      const topEdge = tb.top - (tb.height * tb.scaleY) / 2;
+      if (baseRuns !== undefined) {
+        tb.set('text', content);
+        tb.styles = {};
+        tb.initDimensions();
+        applyRuns(tb, baseRuns);
+      } else {
+        const hasStyles = tb.styles && Object.keys(tb.styles).length > 0;
+        const fw = Number(tb.fontWeight);
+        const baseWeight = Number.isFinite(fw) ? fw : 400;
+        const existingRuns = hasStyles ? extractRuns(tb, tb.fill as string, baseWeight) : [];
+        tb.set('text', content);
+        if (existingRuns.length > 0) {
+          tb.styles = {};
+          tb.initDimensions();
+          applyRuns(tb, existingRuns);
+        } else {
+          tb.initDimensions();
+        }
+      }
+      tb.set('top', topEdge + (tb.height * tb.scaleY) / 2);
+      tb.setCoords();
+      canvas.requestRenderAll();
+      return true;
+    },
+    setBindings(bindings) {
+      if (!(canvas instanceof Canvas) || !currentScene) return;
+      currentScene.bindings = structuredClone(bindings);
     },
   };
 }

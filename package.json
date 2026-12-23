@@ -23,7 +23,7 @@
     "test:unit": "node test/run-unit.mjs",
     "test:parity": "node e2e/run-parity.mjs",
     "test:cli": "node e2eCli/run-cli.mjs",
-    "test:editor": "node e2e/run-editor.mjs",
+    "test:editor": "node e2e/run-editor.mjs && node e2e/run-editor-usability.mjs",
     "test:web2cli": "node e2e/run-web-to-cli.mjs",
     "test:e2e": "node e2e/run-e2e.mjs",
     "test:compositor": "node e2e/run-compositor-parity.mjs",

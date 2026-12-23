@@ -66,8 +66,8 @@ async function editAndSave(project) {
     const content = page.locator('#props-body textarea[data-k="content"]');
     await content.fill(designText);
     await content.blur();
-    // 屬性修改會重新建立面板，等新欄位帶入設計值再綁定。
-    await content.filter({ hasText: designText }).waitFor();
+    // Content 即時同步，不再重建屬性面板。檢查離開欄位後的實際值。
+    assert.equal(await content.inputValue(), designText);
     await page.locator('#props-body input[data-bind-toggle]').click();
     const variable = page.locator('#props-body input[data-bind-var]');
     await variable.fill('msg');
